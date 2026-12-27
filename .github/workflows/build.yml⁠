@@ -1,0 +1,26 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: |
+          unzip -oq MangaTarjim.zip
+          brew install xcodegen
+          cd MangaTarjim
+          xcodegen generate
+          xcodebuild -project MangaTarjim.xcodeproj -scheme MangaTarjim -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/MangaTarjim.app Payload/
+          zip -qry ../MangaTarjim.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MangaTarjim-IPA
+          path: MangaTarjim.ipa
