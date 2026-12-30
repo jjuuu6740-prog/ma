@@ -43,6 +43,7 @@ struct ReaderView: View {
     @AppStorage("mode") private var mode = 0
     @AppStorage("auto") private var auto = false
     @AppStorage("dim") private var dim = 0.0
+    @AppStorage("warm") private var warm = 0.0
     @State private var pages: [URL] = []
     @State private var page = 0
     @State private var start = 0
@@ -67,7 +68,13 @@ struct ReaderView: View {
 
     var body: some View {
         content
-            .overlay { Color.black.opacity(dim).allowsHitTesting(false) }
+            .overlay {
+                ZStack {
+                    Color.black.opacity(dim)
+                    Color.orange.opacity(warm * 0.18)
+                }
+                .allowsHitTesting(false)
+            }
             .background(Color.black)
             .navigationTitle(progress.isEmpty ? "\(page + 1) / \(pages.count)" : progress)
             .navigationBarTitleDisplayMode(.inline)
@@ -107,10 +114,12 @@ struct ReaderView: View {
                 pages = book.pages
                 tall = pages.prefix(3).contains(where: ReaderView.isLongStrip)
                 library.read(book.id, page: book.lastPage)
+                prefetch(after: book.lastPage)
                 autoTranslate()
             }
             .onChange(of: page) { new in
                 library.read(book.id, page: new)
+                prefetch(after: new)
                 autoTranslate()
             }
     }
@@ -121,7 +130,8 @@ struct ReaderView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(pages.indices, id: \.self) { i in
-                            PageView(url: pages[i], jobs: jobs, series: current.notes ?? "")
+                            PageView(url: pages[i], jobs: jobs, series: current.notes ?? "",
+                                     headers: remoteHeaders(for: pages[i]))
                                 .id(i)
                                 .onAppear { page = i }
                         }
@@ -133,11 +143,27 @@ struct ReaderView: View {
         } else {
             TabView(selection: $page) {
                 ForEach(pages.indices, id: \.self) { i in
-                    PageView(url: pages[i], jobs: jobs, series: current.notes ?? "").tag(i)
+                    PageView(url: pages[i], jobs: jobs, series: current.notes ?? "",
+                             headers: remoteHeaders(for: pages[i])).tag(i)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .environment(\.layoutDirection, mode == 0 ? .rightToLeft : .leftToRight)
+        }
+    }
+
+    private func remoteHeaders(for url: URL) -> [String: String] {
+        current.remotePages?.first(where: { $0.url == url.absoluteString })?.headers ?? [:]
+    }
+
+    private func prefetch(after index: Int) {
+        guard let remotePages = current.remotePages else { return }
+        let pending = Array(remotePages.dropFirst(index + 1).prefix(3))
+        Task(priority: .utility) {
+            for page in pending {
+                guard let url = URL(string: page.url) else { continue }
+                _ = try? await SourceNetwork.data(from: url, headers: page.headers ?? [:])
+            }
         }
     }
 
@@ -175,7 +201,10 @@ struct PageView: View {
     let url: URL
     @ObservedObject var jobs: Jobs
     let series: String
+    var headers: [String: String] = [:]
     @State private var image: UIImage?
+    @State private var imageError: String?
+    @State private var loading = false
     @State private var peeking = false
     @State private var editing: Bubble?
     @State private var draft = ""
@@ -211,6 +240,19 @@ struct PageView: View {
                     Text(note).font(.caption).padding(8)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
                 }
+                if let imageError {
+                    VStack(spacing: 8) {
+                        Text(imageError).font(.caption)
+                        Button("إعادة تحميل الصفحة") { Task { await loadImage() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(8)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                } else if loading && image == nil {
+                    ProgressView("تحميل الصفحة…")
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
                 HStack {
                     Button(jobs.busy.contains(url) ? "جارٍ الترجمة…" : "ترجم") {
                         Task { await jobs.translate(url, series: series, force: true) }
@@ -229,7 +271,7 @@ struct PageView: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .task {
-            image = UIImage(contentsOfFile: url.path)
+            await loadImage()
             jobs.load(url)
         }
         .alert("تعديل الترجمة", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } }),
@@ -241,6 +283,24 @@ struct PageView: View {
             Button("إلغاء", role: .cancel) {}
         } message: { bubble in
             Text(bubble.english + (bubble.note.map { "\n\n" + $0 } ?? ""))
+        }
+    }
+
+    @MainActor
+    private func loadImage() async {
+        if url.isFileURL {
+            image = UIImage(contentsOfFile: url.path)
+            return
+        }
+        loading = true
+        imageError = nil
+        defer { loading = false }
+        do {
+            let (data, _) = try await SourceNetwork.data(from: url, headers: headers)
+            guard let decoded = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
+            image = decoded
+        } catch {
+            imageError = error.localizedDescription
         }
     }
 
@@ -269,7 +329,7 @@ struct BubbleLayer: View {
 
     var body: some View {
         GeometryReader { geo in
-            let largest: CGFloat = geo.size.width / 24
+            let largest: CGFloat = geo.size.width / 24 * CGFloat(UserDefaults.standard.double(forKey: "fontScale") == 0 ? 1 : UserDefaults.standard.double(forKey: "fontScale"))
             ForEach(bubbles) { bubble in
                 let w: CGFloat = bubble.area.width * geo.size.width
                 let h: CGFloat = bubble.area.height * geo.size.height

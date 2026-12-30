@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct MangaTarjimApp: App {
     @StateObject private var library = Library()
+    @StateObject private var cloudflare = CloudflareSession.shared
 
     init() {
         Fonts.register()
@@ -15,6 +16,8 @@ struct MangaTarjimApp: App {
                 LibraryView().tabItem { Label("المكتبة", systemImage: "books.vertical") }
                 BrowseView()
                     .tabItem { Label("التصفح", systemImage: "globe") }
+                AnimeView()
+                    .tabItem { Label("أنمي", systemImage: "play.rectangle") }
                 HistoryView().tabItem { Label("السجل", systemImage: "clock") }
                 SettingsView().tabItem { Label("الإعدادات", systemImage: "gearshape") }
             }
@@ -22,6 +25,9 @@ struct MangaTarjimApp: App {
             .environment(\.layoutDirection, .rightToLeft)
             .preferredColorScheme(.dark)
             .task { detectUserAgent() }
+            .sheet(item: $cloudflare.challenge) { challenge in
+                CloudflareChallengeView(request: challenge)
+            }
         }
     }
 }
@@ -63,6 +69,8 @@ struct SettingsView: View {
     @AppStorage("auto") private var auto = false
     @AppStorage("explain") private var explain = true
     @AppStorage("dim") private var dim = 0.0
+    @AppStorage("warm") private var warm = 0.0
+    @AppStorage("fontScale") private var fontScale = 1.0
 
     var body: some View {
         NavigationStack {
@@ -118,9 +126,12 @@ struct SettingsView: View {
                     Toggle("ترجمة تلقائية للصفحة الحالية والتالية", isOn: $auto)
                     Toggle("شرح التعابير والمصطلحات", isOn: $explain)
                     LabeledContent("تعتيم") { Slider(value: $dim, in: 0...0.7) }
+                    LabeledContent("مرشح دافئ") { Slider(value: $warm, in: 0...0.5) }
+                    LabeledContent("حجم خط الترجمة") { Slider(value: $fontScale, in: 0.7...1.5) }
                     NavigationLink("دفتر الكلمات") { WordbookView() }
                     NavigationLink("الخطوط") { FontsView() }
                     NavigationLink("النسخ الاحتياطي") { BackupView() }
+                    NavigationLink("تشخيص المصادر") { SourceDiagnosticsView() }
                     NavigationLink("سجل التشخيص") { LogView() }
                 }
                 Button("مسح الترجمات المحفوظة", role: .destructive) { Translator.clearCache() }

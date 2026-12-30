@@ -1,7 +1,7 @@
 import Foundation
 
 struct RepoSource: Identifiable {
-    enum Kind { case mangayomi, paperback, madara }
+    enum Kind { case mangayomi, paperback, madara, website }
     let id = UUID()
     let name: String
     let language: String
@@ -14,6 +14,7 @@ struct RepoSource: Identifiable {
         case .mangayomi: suffix = ".js"
         case .paperback: suffix = ".paperback"
         case .madara: suffix = ".madara"
+        case .website: suffix = ".site"
         }
         let safe = name.replacingOccurrences(of: "/", with: "-")
         return safe + (language.isEmpty ? "" : " (\(language))") + suffix
@@ -23,8 +24,10 @@ struct RepoSource: Identifiable {
 enum Repository {
     static func parse(_ data: Data, base: URL) -> [RepoSource] {
         let json = try? JSONSerialization.jsonObject(with: data)
+        let root = json as? [String: Any]
         let entries = (json as? [[String: Any]])
             ?? ((json as? [String: Any])?["sources"] as? [[String: Any]])
+            ?? ((root?["extensionList"] as? [String: Any])?["extensions"] as? [[String: Any]])
             ?? []
         return entries.flatMap { entry -> [RepoSource] in
             let name = entry["name"] as? String ?? ""
@@ -46,7 +49,10 @@ enum Repository {
                 let sites = entry["sources"] as? [[String: Any]] ?? []
                 return sites.flatMap { site -> [RepoSource] in
                     let label = site["name"] as? String ?? name
-                    return make(.madara, site["baseUrl"] as? String ?? "", label, site["lang"] as? String ?? "")
+                    let address = (site["baseUrl"] as? String) ?? (site["homeUrl"] as? String) ?? ""
+                    let isAndroidCatalog = entry["resources"] != nil
+                    return make(isAndroidCatalog ? .website : .madara,
+                                address, label, site["lang"] as? String ?? "")
                 }
             }
             if let address = (entry["baseUrl"] as? String)
@@ -65,6 +71,18 @@ enum Repository {
 
 enum RepoManager {
     private static let key = "repos"
+    private static let seededKey = "popularReposSeeded"
+    struct PopularRepository: Identifiable {
+        let name: String
+        let url: URL
+        var id: String { url.absoluteString }
+    }
+    static let popularRepositories: [PopularRepository] = {
+        guard let url = URL(string: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json") else {
+            return []
+        }
+        return [PopularRepository(name: "Keiyoushi community catalog (site links)", url: url)]
+    }()
 
     static var urls: [String] {
         UserDefaults.standard.stringArray(forKey: key) ?? []
@@ -74,6 +92,12 @@ enum RepoManager {
         var saved = urls
         if !saved.contains(url.absoluteString) { saved.append(url.absoluteString) }
         UserDefaults.standard.set(saved, forKey: key)
+    }
+
+    static func addPopularRepositories() {
+        guard !UserDefaults.standard.bool(forKey: seededKey) else { return }
+        for repository in popularRepositories { add(repository.url) }
+        UserDefaults.standard.set(true, forKey: seededKey)
     }
 
     static func remove(_ address: String) {

@@ -262,7 +262,8 @@ enum Translator {
 
     private static func deepl(_ texts: [String], key: String) async throws -> [Translated] {
         let host = key.hasSuffix(":fx") ? "api-free.deepl.com" : "api.deepl.com"
-        var request = URLRequest(url: URL(string: "https://\(host)/v2/translate")!)
+        guard let url = URL(string: "https://\(host)/v2/translate") else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("DeepL-Auth-Key \(key.trimmingCharacters(in: .whitespaces))", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

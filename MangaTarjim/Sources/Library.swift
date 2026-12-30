@@ -12,10 +12,16 @@ struct Book: Identifiable, Codable {
     var lastRead: Date?
     var notes: String?
     var bookmarks: [Int]?
+    var remotePages: [RemotePage]?
+    var category: String?
+    var favorite: Bool?
 
     var folder: URL { documentsDir.appendingPathComponent(id.uuidString) }
 
     var pages: [URL] {
+        if let remotePages {
+            return remotePages.compactMap { URL(string: $0.url) }
+        }
         let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
         return files
             .filter { ["jpg", "jpeg", "png", "webp"].contains($0.pathExtension.lowercased()) && !$0.path.contains("__MACOSX") }
@@ -87,6 +93,29 @@ final class Library: ObservableObject {
         save()
     }
 
+    func replace(_ book: Book) {
+        guard let index = books.firstIndex(where: { $0.id == book.id }) else { return }
+        books[index] = book
+        save()
+    }
+
+    func replaceAll(_ updatedBooks: [Book]) {
+        books = updatedBooks
+        save()
+    }
+
+    func setCategory(_ id: UUID, _ category: String) {
+        guard let index = books.firstIndex(where: { $0.id == id }) else { return }
+        books[index].category = category
+        save()
+    }
+
+    func toggleFavorite(_ id: UUID) {
+        guard let index = books.firstIndex(where: { $0.id == id }) else { return }
+        books[index].favorite = !(books[index].favorite ?? false)
+        save()
+    }
+
     func remove(_ book: Book) {
         try? FileManager.default.removeItem(at: book.folder)
         books.removeAll { $0.id == book.id }
@@ -120,15 +149,38 @@ struct LibraryView: View {
     @State private var importing = false
     @State private var editingBook: Book?
     @State private var notesDraft = ""
+    @State private var category = "all"
+    @State private var search = ""
+
+    private var visibleBooks: [Book] {
+        library.books.filter { book in
+            let matchesSearch = search.isEmpty || book.title.localizedCaseInsensitiveContains(search)
+            let matchesCategory: Bool
+            if category == "favorites" {
+                matchesCategory = book.favorite == true
+            } else if category == "all" {
+                matchesCategory = true
+            } else {
+                matchesCategory = (book.category ?? "reading") == category
+            }
+            return matchesSearch && matchesCategory
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16)], spacing: 20) {
-                    ForEach(library.books) { book in
+                    ForEach(visibleBooks) { book in
                         NavigationLink { ReaderView(book: book) } label: { BookCard(book: book) }
                             .contextMenu {
                                 Button("قاموس وشخصيات المانجا") { notesDraft = book.notes ?? ""; editingBook = book }
+                                Button(book.favorite == true ? "إزالة من المفضلة" : "إضافة للمفضلة") {
+                                    library.toggleFavorite(book.id)
+                                }
+                                Button("قيد القراءة") { library.setCategory(book.id, "reading") }
+                                Button("مكتملة") { library.setCategory(book.id, "completed") }
+                                Button("أريد قراءتها") { library.setCategory(book.id, "planToRead") }
                                 Button("حذف", role: .destructive) { library.remove(book) }
                             }
                     }
@@ -141,16 +193,30 @@ struct LibraryView: View {
                 }
             }
             .overlay {
-                if library.books.isEmpty {
+                if visibleBooks.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "books.vertical").font(.largeTitle)
-                        Text("اضغط + لإضافة CBZ أو PDF أو صور")
+                        Text(library.books.isEmpty ? "اضغط + لإضافة CBZ أو PDF أو صور" : "لا توجد كتب في هذا التصنيف")
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             .navigationTitle("المكتبة")
-            .toolbar { Button { importing = true } label: { Image(systemName: "plus") } }
+            .searchable(text: $search, prompt: "ابحث في المكتبة")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { importing = true } label: { Image(systemName: "plus") }
+                }
+                ToolbarItem(placement: .secondaryAction) {
+                    Menu {
+                        Button("الكل") { category = "all" }
+                        Button("قيد القراءة") { category = "reading" }
+                        Button("مكتملة") { category = "completed" }
+                        Button("أريد قراءتها") { category = "planToRead" }
+                        Button("المفضلة") { category = "favorites" }
+                    } label: { Label("التصنيف", systemImage: "line.3.horizontal.decrease.circle") }
+                }
+            }
             .fileImporter(isPresented: $importing,
                           allowedContentTypes: [.zip, .image, .pdf, .epub, UTType(filenameExtension: "cbz") ?? .zip, UTType(filenameExtension: "cbr") ?? .zip],
                           allowsMultipleSelection: true) { result in

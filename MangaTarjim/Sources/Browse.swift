@@ -37,6 +37,31 @@ struct BrowseView: View {
                     Button("إضافة") { Task { await add() } }
                     if !status.isEmpty { Text(status) }
                 }
+                Section("مستودعات مجتمعية جاهزة") {
+                    ForEach(RepoManager.popularRepositories, id: \.url) { repository in
+                        Button {
+                            RepoManager.add(repository.url)
+                            repositories = RepoManager.urls
+                            Task {
+                                if let data = await fetch(repository.url) {
+                                    repo = Repository.parse(data, base: repository.url)
+                                    status = repo.isEmpty
+                                        ? "المستودع متاح، لكن لا يحتوي روابط مواقع مدعومة"
+                                        : "تم تحميل \(repo.count) رابط موقع. تُستخدم روابط المواقع فقط؛ ملفات APK لا تعمل على iOS."
+                                } else {
+                                    status = "تعذر الوصول إلى المستودع الآن"
+                                }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(repository.name)
+                                Text("تحميل قائمة المواقع المتوافقة مع محرك الويب")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 if !repo.isEmpty {
                     Section("مصادر المستودع: اضغط للتثبيت") {
                         TextField("ابحث بالاسم أو اللغة", text: $filter)
@@ -115,6 +140,7 @@ struct BrowseView: View {
             .navigationTitle("التصفح")
             .task {
                 SourceManager.installBuiltIns()
+                RepoManager.addPopularRepositories()
                 reload()
                 await loadSavedRepositories()
             }
@@ -191,7 +217,7 @@ struct BrowseView: View {
     }
 
     private func install(_ source: RepoSource) async {
-        if source.kind == .madara {
+        if source.kind == .madara || source.kind == .website {
             do {
                 try source.url.absoluteString.write(
                     to: sourcesDir.appendingPathComponent(source.fileName),
@@ -237,7 +263,7 @@ struct BrowseView: View {
                 let file = sourcesDir.appendingPathComponent(source.fileName)
                 guard let old = try? Data(contentsOf: file) else { continue }
                 let new: Data?
-                if source.kind == .madara {
+                if source.kind == .madara || source.kind == .website {
                     new = Data(source.url.absoluteString.utf8)
                 } else {
                     new = await fetch(source.url)
@@ -411,7 +437,7 @@ struct ResultsView: View {
 
     // عنوان موقع المصدر لفتحه في المتصفح الداخلي
     private func site(_ file: URL) -> URL? {
-        if file.pathExtension == "madara" {
+        if file.pathExtension == "madara" || file.pathExtension == "site" {
             let address = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
             return URL(string: address)
         }
@@ -496,16 +522,26 @@ struct DetailsView: View {
                 Button("افتح الموقع لتخطي الحماية") { protecting = true }
             }
             ForEach(details?.chapters ?? []) { chapter in
-                Button {
-                    Task { await read(chapter) }
-                } label: {
-                    HStack {
-                        Text(chapter.name)
-                        Spacer()
-                        if saved.first(where: { $0.title == title(chapter) })?.lastRead != nil {
-                            Image(systemName: "checkmark")
+                HStack {
+                    Button {
+                        Task { await read(chapter) }
+                    } label: {
+                        HStack {
+                            Text(chapter.name)
+                            Spacer()
+                            if saved.first(where: { $0.title == title(chapter) })?.lastRead != nil {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+                    Button {
+                        Task { await download(chapter) }
+                    } label: {
+                        Image(systemName: "arrow.down.to.line")
+                            .accessibilityLabel("تنزيل الفصل دون اتصال")
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -556,25 +592,51 @@ struct DetailsView: View {
             reading = book
             return
         }
-        let book = Book(title: title(chapter))
         do {
-            status = "جارٍ تحميل الفصل…"
+            status = "جارٍ تجهيز الفصل للبث…"
             let pages = try await makeSource(file).fetchPages(chapter)
-            try FileManager.default.createDirectory(at: book.folder, withIntermediateDirectories: true)
-            for (i, page) in pages.enumerated() {
-                status = "تحميل الصفحة \(i + 1) من \(pages.count)"
-                guard let url = URL(string: page.url) else { throw URLError(.badURL) }
-                let (data, _) = try await SourceNetwork.data(from: url, headers: page.headers ?? [:])
-                try data.write(to: book.folder.appendingPathComponent(String(format: "%04d.jpg", i)))
-            }
-            if book.pages.isEmpty { throw URLError(.zeroByteResource) }
+            guard !pages.isEmpty else { throw URLError(.zeroByteResource) }
+            let book = Book(title: title(chapter), remotePages: pages)
             library.insert(book)
-            failedChapter = nil
             status = ""
             reading = book
         } catch {
-            try? FileManager.default.removeItem(at: book.folder)
             status = error.localizedDescription
+            failedChapter = chapter
+            site = (error as? SourceError)?.site
+        }
+    }
+
+    private func download(_ chapter: RemoteChapter) async {
+        let existing = saved.first(where: { $0.title == title(chapter) })
+        if let existing, existing.remotePages == nil {
+            status = "الفصل محفوظ دون اتصال"
+            return
+        }
+        let book = existing ?? Book(title: title(chapter))
+        do {
+            status = "جارٍ تنزيل الفصل…"
+            let pages: [RemotePage]
+            if let remotePages = book.remotePages {
+                pages = remotePages
+            } else {
+                pages = try await makeSource(file).fetchPages(chapter)
+            }
+            try FileManager.default.createDirectory(at: book.folder, withIntermediateDirectories: true)
+            for (index, page) in pages.enumerated() {
+                status = "تحميل الصفحة \(index + 1) من \(pages.count)"
+                guard let url = URL(string: page.url) else { throw URLError(.badURL) }
+                let (data, _) = try await SourceNetwork.data(from: url, headers: page.headers ?? [:])
+                try data.write(to: book.folder.appendingPathComponent(String(format: "%04d.jpg", index)), options: .atomic)
+            }
+            var offline = book
+            offline.remotePages = nil
+            guard !offline.pages.isEmpty else { throw URLError(.zeroByteResource) }
+            if existing == nil { library.insert(offline) } else { library.replace(offline) }
+            status = "اكتمل تنزيل الفصل دون اتصال"
+        } catch {
+            if existing == nil { try? FileManager.default.removeItem(at: book.folder) }
+            status = "تعذر تنزيل الفصل: \(error.localizedDescription)"
             failedChapter = chapter
             site = (error as? SourceError)?.site
         }

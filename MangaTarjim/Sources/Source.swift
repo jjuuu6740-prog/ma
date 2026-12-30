@@ -33,9 +33,10 @@ struct Details: Decodable {
     let chapters: [RemoteChapter]?
 }
 
-struct RemotePage: Decodable {
+struct RemotePage: Codable, Identifiable {
     let url: String
     var headers: [String: String]?
+    var id: String { url }
     private enum CodingKeys: CodingKey { case url, headers }
     init(url: String, headers: [String: String]) {
         self.url = url
@@ -85,10 +86,22 @@ enum SourceNetwork {
         prepare(&request)
 
         var lastError: Error = URLError(.badServerResponse)
+        var challenged = false
         for attempt in 0..<3 {
             do {
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                let responseText = String(data: data.prefix(32_768), encoding: .utf8)?.lowercased() ?? ""
+                let challengePage = responseText.contains("just a moment")
+                    || responseText.contains("cf-chl-")
+                    || responseText.contains("cloudflare ray id")
+                if !challenged && (http.statusCode == 403 || challengePage) {
+                    challenged = true
+                    await CloudflareSession.shared.waitForChallenge(at: url)
+                    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                    prepare(&request)
+                    continue
+                }
                 guard (200..<300).contains(http.statusCode) else {
                     throw SourceError(message: "طلب المصدر فشل [HTTP \(http.statusCode)]", site: url)
                 }
@@ -159,7 +172,7 @@ enum SourceManager {
 
 @MainActor
 final class MangaDexSource: MangaSource {
-    private let api = URL(string: "https://api.mangadex.org/")!
+    private let api = URL(string: "https://api.mangadex.org/")
     private let language: String
 
     init(file: URL) {
@@ -175,7 +188,10 @@ final class MangaDexSource: MangaSource {
     }
 
     private func list(_ query: String, order: String) async throws -> [RemoteManga] {
-        var components = URLComponents(url: api.appendingPathComponent("manga"), resolvingAgainstBaseURL: false)!
+        guard let api,
+              var components = URLComponents(url: api.appendingPathComponent("manga"), resolvingAgainstBaseURL: false) else {
+            throw URLError(.badURL)
+        }
         components.queryItems = [
             URLQueryItem(name: "limit", value: "50"),
             URLQueryItem(name: "includes[]", value: "cover_art"),
@@ -203,6 +219,7 @@ final class MangaDexSource: MangaSource {
     }
 
     func fetchDetails(_ manga: RemoteManga) async throws -> Details {
+        guard let api else { throw URLError(.badURL) }
         let id = manga.link.replacingOccurrences(of: "mdx:", with: "")
         let (mangaData, _) = try await SourceNetwork.data(from: api.appendingPathComponent("manga/\(id)"))
         let mangaRoot = try JSONSerialization.jsonObject(with: mangaData) as? [String: Any]
@@ -227,6 +244,7 @@ final class MangaDexSource: MangaSource {
     }
 
     func fetchPages(_ chapter: RemoteChapter) async throws -> [RemotePage] {
+        guard let api else { throw URLError(.badURL) }
         let id = chapter.url.replacingOccurrences(of: "mdx:", with: "")
         let endpoint = try SourceNetwork.url("at-home/server/\(id)", base: api)
         let (data, _) = try await SourceNetwork.data(from: endpoint)
@@ -244,6 +262,7 @@ final class MangaDexSource: MangaSource {
     }
 
     private func feedURL(mangaID: String) throws -> URL {
+        guard let api else { throw URLError(.badURL) }
         var components = URLComponents(url: api.appendingPathComponent("manga/\(mangaID)/feed"),
                                        resolvingAgainstBaseURL: false)
         components?.queryItems = [
@@ -269,26 +288,45 @@ final class HTMLCatalogSource: MangaSource {
     func search(_ query: String) async throws -> [RemoteManga] {
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         if !query.isEmpty {
-            components?.queryItems = [URLQueryItem(name: "s", value: query),
-                                      URLQueryItem(name: "post_type", value: "wp-manga")]
+            components?.queryItems = [URLQueryItem(name: "s", value: query)]
         }
         guard let url = components?.url else { throw URLError(.badURL) }
         let html = try await page(url)
+        var results = parseSearch(html, pageURL: url)
+        if !query.isEmpty {
+            var madaraComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            madaraComponents?.queryItems = [
+                URLQueryItem(name: "s", value: query),
+                URLQueryItem(name: "post_type", value: "wp-manga")
+            ]
+            if let madaraURL = madaraComponents?.url, madaraURL != url {
+                results += parseSearch(try await page(madaraURL), pageURL: madaraURL)
+            }
+        }
+        if results.isEmpty, let rendered = try? await DOMExtractor.html(for: url) {
+            results = parseSearch(rendered, pageURL: url)
+        }
+        if results.isEmpty, base.host?.contains("mangadex.org") == true {
+            return try await MangaDexSource(file: sourcesDir.appendingPathComponent("MangaDex.mangadex")).search(query)
+        }
+        return Array(Dictionary(grouping: results, by: \.link).compactMap { $0.value.first }.prefix(60))
+    }
+
+    private func parseSearch(_ html: String, pageURL: URL) -> [RemoteManga] {
         let anchors = matches(#"(?is)<a\b([^>]*?)href\s*=\s*["']([^"']+)["']([^>]*)>(.*?)</a>"#, in: html)
         var results: [RemoteManga] = []
         var seen = Set<String>()
         for parts in anchors {
             guard parts.count == 5,
-                  let target = URL(string: decodeHTML(parts[2]), relativeTo: url)?.absoluteURL,
+                  let target = URL(string: decodeHTML(parts[2]), relativeTo: pageURL)?.absoluteURL,
                   target.host == base.host, target.path != "/", seen.insert(target.absoluteString).inserted else { continue }
-            let title = decodeHTML(parts[4].replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression))
+            let textTitle = parts[4].replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            let titleAttribute = matches(#"(?i)\btitle\s*=\s*["']([^"']+)["']"#, in: parts[0]).first?.last ?? ""
+            let title = decodeHTML(textTitle.isEmpty ? titleAttribute : textTitle)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard title.count > 1, !title.lowercased().contains("chapter") else { continue }
-            let imageMatch = matches(#"(?is)<img\b[^>]*(?:data-src|data-lazy-src|src)\s*=\s*["']([^"']+)["']"#,
-                                     in: parts[0])
-            let imageURL = imageMatch.first?.dropFirst().first.flatMap {
-                URL(string: decodeHTML($0), relativeTo: url)?.absoluteString
-            }
+            guard title.count > 1, !title.lowercased().contains("chapter"),
+                  title.range(of: #"(?i)(chapter|episode|فصل|حلقة)\s*[\d۰-۹]+"#, options: .regularExpression) == nil else { continue }
+            let imageURL = extractImage(in: parts[0], relativeTo: pageURL)
             results.append(RemoteManga(name: title, imageUrl: imageURL, link: "html:\(target.absoluteString)"))
             if results.count == 60 { break }
         }
@@ -311,8 +349,7 @@ final class HTMLCatalogSource: MangaSource {
         }
         let description = matches(#"(?is)<(?:div|p)\b[^>]*class\s*=\s*["'][^"']*(?:description|summary|excerpt)[^"']*["'][^>]*>(.*?)</(?:div|p)>"#, in: html)
             .first?.last.map { decodeHTML($0.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)).trimmingCharacters(in: .whitespacesAndNewlines) }
-        let cover = matches(#"(?is)<img\b[^>]*(?:data-src|data-lazy-src|src)\s*=\s*["']([^"']+)["']"#, in: html)
-            .first?.dropFirst().first.flatMap { URL(string: decodeHTML($0), relativeTo: url)?.absoluteString }
+        let cover = extractImage(in: html, relativeTo: url)
         return Details(imageUrl: cover, description: description, genre: nil, chapters: chapters)
     }
 
@@ -320,10 +357,11 @@ final class HTMLCatalogSource: MangaSource {
         let address = String(chapter.url.dropFirst("html:".count))
         guard let url = URL(string: address) else { throw URLError(.badURL) }
         let html = try await page(url)
-        let images = matches(#"(?is)<img\b[^>]*(?:data-src|data-lazy-src|data-original|src)\s*=\s*["']([^"']+)["']"#, in: html)
+        let images = matches(#"(?is)<img\b[^>]*>"#, in: html)
             .compactMap { fields -> RemotePage? in
-                guard let raw = fields.dropFirst().first,
-                      let image = URL(string: decodeHTML(raw), relativeTo: url)?.absoluteURL,
+                guard let tag = fields.first,
+                      let address = extractImage(in: tag, relativeTo: url),
+                      let image = URL(string: address),
                       ["jpg", "jpeg", "png", "webp"].contains(image.pathExtension.lowercased()) else { return nil }
                 return RemotePage(url: image.absoluteString, headers: ["Referer": url.absoluteString])
             }
@@ -354,6 +392,53 @@ final class HTMLCatalogSource: MangaSource {
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+
+    private func extractImage(in html: String, relativeTo url: URL) -> String? {
+        let tags = matches(#"(?is)<img\b[^>]*>"#, in: html)
+        guard let tag = tags.first?.first else { return nil }
+        let attributes = matches(#"(?is)\b(data-src|data-lazy-src|data-original|data-cfsrc|srcset|data-srcset|src)\s*=\s*["']([^"']+)["']"#, in: tag)
+        let candidates = ["data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-srcset", "srcset", "src"]
+        for name in candidates {
+            guard let raw = attributes.first(where: { $0.count > 2 && $0[1].lowercased() == name })?[2] else { continue }
+            let first = raw.split(separator: ",").first.map { String($0).split(separator: " ").first.map(String.init) ?? "" } ?? ""
+            if let image = URL(string: decodeHTML(first), relativeTo: url)?.absoluteURL,
+               ["http", "https"].contains(image.scheme?.lowercased() ?? "") {
+                return image.absoluteString
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+final class CommunitySiteSource: MangaSource {
+    private let html: HTMLCatalogSource
+    private let madara: MadaraSource
+
+    init(site: URL) {
+        html = HTMLCatalogSource(site: site)
+        madara = MadaraSource(site: site)
+    }
+
+    func search(_ query: String) async throws -> [RemoteManga] {
+        do {
+            let results = try await html.search(query)
+            if !results.isEmpty { return results }
+        } catch {
+            Log.add("محوّل HTML: \(error.localizedDescription)")
+        }
+        return try await madara.search(query)
+    }
+
+    func fetchDetails(_ manga: RemoteManga) async throws -> Details {
+        if manga.link.hasPrefix("html:") { return try await html.fetchDetails(manga) }
+        return try await madara.fetchDetails(manga)
+    }
+
+    func fetchPages(_ chapter: RemoteChapter) async throws -> [RemotePage] {
+        if chapter.url.hasPrefix("html:") { return try await html.fetchPages(chapter) }
+        return try await madara.fetchPages(chapter)
     }
 }
 
@@ -414,8 +499,16 @@ private final class HTTPBridge: NSObject, WKScriptMessageHandlerWithReply {
         if let body = info["body"] as? String { request.httpBody = Data(body.utf8) }
         lastURL = url
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var (data, response) = try await URLSession.shared.data(for: request)
+            var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = String(data: data.prefix(32_768), encoding: .utf8)?.lowercased() ?? ""
+            if status == 403 || body.contains("just a moment") || body.contains("cf-chl-") {
+                await CloudflareSession.shared.waitForChallenge(at: url)
+                request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                prepare(&request)
+                (data, response) = try await URLSession.shared.data(for: request)
+                status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            }
             lastStatus = status
             let html = String(decoding: data, as: UTF8.self)
             if let a = html.range(of: "<title>"), let b = html.range(of: "</title>", range: a.upperBound..<html.endIndex) {

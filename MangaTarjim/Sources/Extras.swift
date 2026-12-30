@@ -142,6 +142,37 @@ enum Backup {
         return file
     }
 
+    static func makeJSON(books: [Book]) throws -> URL {
+        let keys = [
+            "tm", "words", "glossary", "geminiKey", "engine", "openaiKey", "openaiModel",
+            "deeplKey", "groqKey", "groqModel", "openrouterKey", "openrouterModel",
+            "customAgent", "agent", "doh", "geminiModel", "casual", "mode", "auto",
+            "explain", "dim", "warm", "fontScale", "font", "shoutFont", "repos", "sourceEnabled",
+            "sourceLanguages", "trackedAnime"
+        ]
+        let settings = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+            UserDefaults.standard.object(forKey: key).map { (key, $0) }
+        })
+        let encodedBooks = try JSONSerialization.jsonObject(with: JSONEncoder().encode(books))
+        let data = try JSONSerialization.data(withJSONObject: ["books": encodedBooks, "settings": settings],
+                                              options: [.prettyPrinted, .sortedKeys])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("MangaTarjim-backup.json")
+        try data.write(to: file, options: .atomic)
+        return file
+    }
+
+    static func restoreJSON(_ url: URL) throws -> ([Book], [String: Any]) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let booksData = try? JSONSerialization.data(withJSONObject: root["books"] ?? []),
+              let settings = root["settings"] as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return (try JSONDecoder().decode([Book].self, from: booksData), settings)
+    }
+
     static func restore(_ url: URL) throws {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -166,7 +197,9 @@ struct BackupView: View {
     @EnvironmentObject var library: Library
     @State private var file: URL?
     @State private var restoring = false
+    @State private var restoringJSON = false
     @State private var status = ""
+    @State private var jsonFile: URL?
 
     var body: some View {
         Form {
@@ -174,7 +207,13 @@ struct BackupView: View {
                 do { file = try Backup.make() } catch { status = error.localizedDescription }
             }
             if let file { ShareLink("حفظ النسخة", item: file) }
+            Button("تصدير المكتبة والإعدادات كـ JSON") {
+                do { jsonFile = try Backup.makeJSON(books: library.books) }
+                catch { status = error.localizedDescription }
+            }
+            if let jsonFile { ShareLink("حفظ نسخة JSON", item: jsonFile) }
             Button("استعادة نسخة") { restoring = true }
+            Button("استيراد نسخة JSON") { restoringJSON = true }
             Text(status)
         }
         .navigationTitle("النسخ الاحتياطي")
@@ -185,6 +224,61 @@ struct BackupView: View {
                 status = "تمت الاستعادة"
             } catch {
                 status = error.localizedDescription
+            }
+        }
+        .fileImporter(isPresented: $restoringJSON, allowedContentTypes: [.json]) { result in
+            do {
+                let (books, settings) = try Backup.restoreJSON(result.get())
+                for (key, value) in settings { UserDefaults.standard.set(value, forKey: key) }
+                library.replaceAll(books)
+                status = "تم استيراد المكتبة والإعدادات"
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct SourceDiagnosticsView: View {
+    @State private var files: [URL] = []
+    @State private var states: [String: String] = [:]
+
+    var body: some View {
+        List(files, id: \.self) { file in
+            VStack(alignment: .leading, spacing: 6) {
+                Text(file.deletingPathExtension().lastPathComponent)
+                    .font(.headline)
+                Text(states[file.lastPathComponent] ?? "لم يُختبر")
+                    .font(.caption)
+                    .foregroundColor(states[file.lastPathComponent]?.hasPrefix("سليم") == true ? .green : .secondary)
+            }
+        }
+        .navigationTitle("تشخيص المصادر")
+        .toolbar {
+            Button("اختبار الكل") { Task { await testAll() } }
+        }
+        .task { reload() }
+    }
+
+    private func reload() {
+        files = ((try? FileManager.default.contentsOfDirectory(at: sourcesDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { !["apk", "aix"].contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    @MainActor
+    private func testAll() async {
+        for file in files {
+            states[file.lastPathComponent] = "جارٍ الاختبار…"
+            do {
+                let results = try await makeSource(file).search("")
+                states[file.lastPathComponent] = results.isEmpty ? "اتصال سليم، لكن دون نتائج" : "سليم (\(results.count) نتيجة)"
+            } catch {
+                let message = error.localizedDescription
+                states[file.lastPathComponent] = message.localizedCaseInsensitiveContains("403")
+                    || message.localizedCaseInsensitiveContains("cloudflare")
+                    ? "يحتاج تجاوز Cloudflare: \(message)"
+                    : "خطأ: \(message)"
             }
         }
     }
@@ -392,12 +486,12 @@ func makeSource(_ file: URL) -> any MangaSource {
     if file.pathExtension == "mangadex" { return MangaDexSource(file: file) }
     if file.pathExtension == "site" {
         let address = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        return HTMLCatalogSource(site: URL(string: address) ?? file)
+        return CommunitySiteSource(site: URL(string: address) ?? file)
     }
     if file.pathExtension == "paperback" { return PaperbackSource(file: file) }
     if file.pathExtension == "madara" {
         let address = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        return MadaraSource(site: URL(string: address) ?? file)
+        return CommunitySiteSource(site: URL(string: address) ?? file)
     }
     return MangayomiSource(file: file)
 }
