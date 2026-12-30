@@ -11,7 +11,6 @@ jobs:
       - name: Build unsigned IPA
         run: |
           set -euo pipefail
-          unzip -oq MangaTarjim.zip
           brew install xcodegen
           cd MangaTarjim
           xcodegen generate
