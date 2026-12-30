@@ -1,0 +1,9 @@
+include: project.yml
+packages:
+  Unrar:
+    url: https://github.com/mtgto/Unrar.swift
+    branch: main
+targets:
+  MangaTarjim:
+    dependencies:
+      - package: Unrar
