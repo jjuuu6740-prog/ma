@@ -40,22 +40,11 @@ struct BrowseView: View {
                 Section("مستودعات مجتمعية جاهزة") {
                     ForEach(RepoManager.popularRepositories, id: \.url) { repository in
                         Button {
-                            RepoManager.add(repository.url)
-                            repositories = RepoManager.urls
-                            Task {
-                                if let data = await fetch(repository.url) {
-                                    repo = Repository.parse(data, base: repository.url)
-                                    status = repo.isEmpty
-                                        ? "المستودع متاح، لكن لا يحتوي روابط مواقع مدعومة"
-                                        : "تم تحميل \(repo.count) رابط موقع. تُستخدم روابط المواقع فقط؛ ملفات APK لا تعمل على iOS."
-                                } else {
-                                    status = "تعذر الوصول إلى المستودع الآن"
-                                }
-                            }
+                            Task { await openRepo(repository.url) }
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(repository.name)
-                                Text("تحميل قائمة المواقع المتوافقة مع محرك الويب")
+                                Text(repository.description)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -156,8 +145,9 @@ struct BrowseView: View {
     private func loadSavedRepositories() async {
         var loaded: [RepoSource] = []
         for address in repositories {
-            guard let url = URL(string: address), let data = await fetch(url) else { continue }
-            loaded += Repository.parse(data, base: url)
+            guard let url = URL(string: address),
+                  let result = await loadRepositoryIndex(url) else { continue }
+            loaded += result.sources
         }
         repo = loaded
     }
@@ -176,19 +166,26 @@ struct BrowseView: View {
         if base.pathExtension.lowercased() == "html" { base.deleteLastPathComponent() }
         status = "جارٍ التعرف على الرابط…"
         repo = []
+        if let result = await loadRepositoryIndex(base) {
+            repo = result.sources
+            if result.url != base { RepoManager.remove(base.absoluteString) }
+            RepoManager.add(result.url)
+            repositories = RepoManager.urls
+            status = "وجدت \(repo.count) مصدراً، اختر من القائمة"
+            return
+        }
+        await addMadara(URL(string: "/", relativeTo: url)?.absoluteURL ?? url, name: url.host ?? "madara")
+    }
+
+    private func loadRepositoryIndex(_ base: URL) async -> (url: URL, sources: [RepoSource])? {
         let candidates = base.pathExtension.lowercased() == "json" ? [base]
             : ["versioning.json", "index.min.json", "index.json"].map { base.appendingPathComponent($0) }
         for candidate in candidates {
             guard let data = await fetch(candidate) else { continue }
-            repo = Repository.parse(data, base: candidate)
-            if !repo.isEmpty {
-                RepoManager.add(candidate)
-                repositories = RepoManager.urls
-                status = "وجدت \(repo.count) مصدراً، اختر من القائمة"
-                return
-            }
+            let parsed = Repository.parse(data, base: candidate)
+            if !parsed.isEmpty { return (candidate, parsed) }
         }
-        await addMadara(URL(string: "/", relativeTo: url)?.absoluteURL ?? url, name: url.host ?? "madara")
+        return nil
     }
 
     // يفحص الموقع قبل إضافته

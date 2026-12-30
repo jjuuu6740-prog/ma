@@ -31,7 +31,8 @@ enum Repository {
             ?? []
         return entries.flatMap { entry -> [RepoSource] in
             let name = entry["name"] as? String ?? ""
-            let isMihon = entry["pkg"] != nil
+            let isMihon = entry["pkg"] != nil || entry["packageName"] != nil
+            if entry["isManga"] as? Bool == false { return [] }
 
             func make(_ kind: RepoSource.Kind, _ address: String, _ title: String, _ language: String = "") -> [RepoSource] {
                 guard !address.isEmpty,
@@ -42,8 +43,9 @@ enum Repository {
             }
 
             if let code = entry["sourceCodeUrl"] as? String {
-                guard URL(string: code, relativeTo: base)?.pathExtension.lowercased() == "js" else { return [] }
-                return make(.mangayomi, code, name, entry["lang"] as? String ?? "")
+                if URL(string: code, relativeTo: base)?.pathExtension.lowercased() == "js" {
+                    return make(.mangayomi, code, name, entry["lang"] as? String ?? "")
+                }
             }
             if isMihon {
                 let sites = entry["sources"] as? [[String: Any]] ?? []
@@ -59,7 +61,9 @@ enum Repository {
                 ?? (entry["baseURL"] as? String)
                 ?? (entry["base_url"] as? String)
                 ?? (entry["website"] as? String) {
-                return make(.madara, address, name, entry["lang"] as? String ?? "")
+                let type = entry["typeSource"] as? String ?? ""
+                let kind: RepoSource.Kind = type.localizedCaseInsensitiveContains("madara") ? .madara : .website
+                return make(kind, address, name, entry["lang"] as? String ?? "")
             }
             if let id = entry["id"] as? String {
                 return make(.paperback, id + "/source.js", name, entry["lang"] as? String ?? "")
@@ -71,18 +75,34 @@ enum Repository {
 
 enum RepoManager {
     private static let key = "repos"
-    private static let seededKey = "popularReposSeeded"
+    private static let seededVersionKey = "popularReposSeedVersion"
     struct PopularRepository: Identifiable {
         let name: String
+        let description: String
         let url: URL
         var id: String { url.absoluteString }
     }
-    static let popularRepositories: [PopularRepository] = {
-        guard let url = URL(string: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json") else {
-            return []
-        }
-        return [PopularRepository(name: "Keiyoushi community catalog (site links)", url: url)]
-    }()
+    private static let repositoryCatalogs = [
+        (
+            "Keiyoushi — Mihon / Tachiyomi",
+            "كتالوج مجتمعي واسع؛ يستورد روابط المواقع فقط ولا يثبت APK.",
+            "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json"
+        ),
+        (
+            "Mangayomi Community",
+            "مصادر JavaScript وروابط المواقع؛ ملفات Dart لا تُشغّل داخل التطبيق.",
+            "https://raw.githubusercontent.com/mangayomi-forked/mangayomi-extensions/main/index.json"
+        ),
+        (
+            "TheNetsky — Paperback 0.8",
+            "إضافات Paperback 0.8 المتوافقة مع محرك التطبيق.",
+            "https://raw.githubusercontent.com/TheNetsky/netskys-extensions/gh-pages/0.8/versioning.json"
+        )
+    ]
+    static let popularRepositories: [PopularRepository] = repositoryCatalogs.compactMap { catalog in
+        guard let url = URL(string: catalog.2) else { return nil }
+        return PopularRepository(name: catalog.0, description: catalog.1, url: url)
+    }
 
     static var urls: [String] {
         UserDefaults.standard.stringArray(forKey: key) ?? []
@@ -95,9 +115,11 @@ enum RepoManager {
     }
 
     static func addPopularRepositories() {
-        guard !UserDefaults.standard.bool(forKey: seededKey) else { return }
-        for repository in popularRepositories { add(repository.url) }
-        UserDefaults.standard.set(true, forKey: seededKey)
+        guard UserDefaults.standard.integer(forKey: seededVersionKey) < 1 else { return }
+        for repository in popularRepositories {
+            add(repository.url)
+        }
+        UserDefaults.standard.set(1, forKey: seededVersionKey)
     }
 
     static func remove(_ address: String) {
